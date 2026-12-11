@@ -15,11 +15,50 @@ final class AppModel: ObservableObject {
     @Published private(set) var usage: [String: UsageState] = [:]
 
     private var store: AccountStore?
-    private var signIn: WebSignIn?
+    private var signIn: Task<Data, Error>?
     private var usageTask: Task<Void, Never>?
     private var usageCheckedAt = Date.distantPast
 
+    // Keep a rotated login available for retry if the Keychain temporarily refuses a write.
+    private var pending: [String: (original: Data, fresh: Data)] = [:]
+
     init() { refresh() }
+
+    #if ACCOUNT_TESTS
+    init(testStore: AccountStore, waitingFor task: Task<Void, Never>) throws {
+        store = testStore
+        usageTask = task
+        _ = try snapshot(testStore)
+    }
+    #endif
+
+    private func flushPending(_ store: AccountStore) throws {
+        for (key, pair) in pending {
+            do { try store.saveRefreshed(pair.fresh, for: key, replacing: pair.original) }
+            catch AccountStore.StoreError.changed { pending[key] = nil; continue }
+            pending[key] = nil
+        }
+    }
+
+    private func snapshot(_ store: AccountStore) throws -> AccountStore.Login? {
+        accounts = store.accounts
+        do { try CodexConfig.requireFileStore(codexHome: store.codexHome) }
+        catch CodexConfig.ConfigError.fileRequired {
+            usesFileStore = false
+            currentKey = nil
+            usage = [:]
+            return nil
+        } catch {
+            usesFileStore = false
+            throw error
+        }
+        usesFileStore = true
+        try flushPending(store)
+        let login = try store.syncCurrent()
+        currentKey = login?.identity.key
+        accounts = store.accounts
+        return login
+    }
 
     /// Picks up the account Codex is signed in to now (saving it if it's new)
     /// and re-reads everything shown in the menu.
@@ -29,60 +68,100 @@ final class AppModel: ObservableObject {
             if self.store == nil { explainKeychainPromptAfterUpdate() }
             let store = try self.store ?? AccountStore()
             self.store = store
-            usesFileStore = CodexConfig.usesFileStore(codexHome: store.codexHome)
-            currentKey = try store.syncCurrent()
-            accounts = store.accounts
+            _ = try snapshot(store)
         } catch {
+            currentKey = nil
+            usage = [:]
             errorMessage = error.localizedDescription
         }
     }
 
     // MARK: Usage
 
-    /// Re-reads every account's usage, at most once every 5 seconds unless forced.
     func refreshUsage(force: Bool = false) {
-        guard let store, usageTask == nil, force || Date().timeIntervalSince(usageCheckedAt) > 5 else { return }
+        guard let store, busy == nil, usageTask == nil,
+              force || Date().timeIntervalSince(usageCheckedAt) > 5 else { return }
+        let current: AccountStore.Login?
+        do { current = try snapshot(store) }
+        catch {
+            currentKey = nil
+            usage = [:]
+            errorMessage = error.localizedDescription
+            return
+        }
+        guard usesFileStore else { return }
         usageCheckedAt = Date()
-        let current = currentKey
         let jobs = accounts.compactMap { account -> (String, Data, Bool)? in
-            let isCurrent = account.key == current
-            guard let auth = store.authForUsage(account.key, isCurrent: isCurrent) else { return nil }
-            return (account.key, auth, isCurrent)
+            guard let auth = store.authForUsage(account.key, current: current) else { return nil }
+            return (account.key, auth, account.key == current?.identity.key)
         }
         for (key, _, _) in jobs where usage[key] == nil { usage[key] = .loading }
         usageTask = Task {
-            await withTaskGroup(of: (String, Result<(Usage, Data?), Error>).self) { group in
+            defer { usageTask = nil }
+            await withTaskGroup(of: (String, Result<Usage, Error>).self) { group in
                 for (key, auth, isCurrent) in jobs {
-                    // Only Codex refreshes the login it's using; the others are refreshed here.
                     group.addTask {
-                        do { return (key, .success(try await UsageClient.fetch(auth: auth, mayRefresh: !isCurrent))) }
-                        catch { return (key, .failure(error)) }
+                        do {
+                            let value = try await UsageClient.fetch(auth: auth, mayRefresh: !isCurrent) { fresh in
+                                do { try store.saveRefreshed(fresh, for: key, replacing: auth) }
+                                catch AccountStore.StoreError.changed { throw AccountStore.StoreError.changed }
+                                catch {
+                                    self.pending[key] = (auth, fresh)
+                                    self.errorMessage = "Couldn't save the refreshed login. Reopen the menu to retry before quitting. " + error.localizedDescription
+                                    throw error
+                                }
+                            }
+                            return (key, .success(value))
+                        } catch { return (key, .failure(error)) }
                     }
                 }
                 for await (key, result) in group {
+                    guard accounts.contains(where: { $0.key == key }) else { continue }
+                    do {
+                        guard try store.currentLogin()?.data == current?.data else {
+                            usage = [:]
+                            usageCheckedAt = .distantPast
+                            refresh()
+                            continue
+                        }
+                    } catch {
+                        usage = [:]
+                        currentKey = nil
+                        errorMessage = error.localizedDescription
+                        continue
+                    }
                     switch result {
-                    case .success(let (value, refreshed)):
-                        usage[key] = .loaded(value)
-                        if let refreshed { try? store.saveRefreshed(refreshed, for: key) }
-                    case .failure(let error):
-                        // Keep showing the last numbers if a later check fails.
-                        if case .loaded = usage[key] { continue }
-                        usage[key] = .unavailable((error as? UsageError ?? .unavailable).localizedDescription)
+                    case .success(let value): usage[key] = .loaded(value)
+                    case .failure(let error): usage[key] = (usage[key] ?? .loading).failed(error)
                     }
                 }
             }
-            usageTask = nil
         }
     }
 
     // MARK: Switching
 
     func switchTo(_ account: Account) async {
-        guard let store, busy == nil, account.key != currentKey else { return }
+        guard let store, busy == nil, !signingIn, !checkingForUpdates, usesFileStore,
+              account.key != currentKey else { return }
+        busy = "Preparing switch…"
+        defer {
+            busy = nil
+            refresh()
+            refreshUsage(force: true)
+        }
         errorMessage = nil
         // A usage check may be refreshing this account's saved login; let it finish
         // so the switch uses the newest tokens.
         await usageTask?.value
+        do {
+            _ = try snapshot(store)
+            guard usesFileStore, currentKey != account.key,
+                  accounts.contains(where: { $0.key == account.key }) else { return }
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
         let codexWasOpen = CodexApp.isRunning
         do {
             if codexWasOpen {
@@ -101,36 +180,37 @@ final class AppModel: ObservableObject {
                 "That session keeps using the old account and could put it back when it refreshes. "
                 + "Close it first if you can.",
                 ok: "Switch Anyway") {
-                busy = nil
                 if codexWasOpen { await CodexApp.relaunch() }
                 return
             }
 
-            // Swap the file and reopen Codex first; the Keychain write happens while it starts.
             busy = "Switching…"
             try store.activate(account.key)
-            if codexWasOpen { Task { await CodexApp.relaunch() } }
-            try store.saveChanges()
         } catch {
             errorMessage = error.localizedDescription
-            if codexWasOpen && !CodexApp.isRunning { await CodexApp.relaunch() }
         }
-        busy = nil
-        refresh()
-        refreshUsage(force: true)
+        if codexWasOpen && !CodexApp.isRunning { await CodexApp.relaunch() }
     }
 
     // MARK: Adding
 
     func addAccount() async {
-        guard let store, !signingIn else { return }
+        await addAccount { try await WebSignIn().run() }
+    }
+
+    func addAccount(using authenticate: @escaping @MainActor () async throws -> Data) async {
+        guard let store, !signingIn, busy == nil, !checkingForUpdates else { return }
         errorMessage = nil
         signingIn = true
-        let flow = WebSignIn()
-        signIn = flow
+        let task = Task { try await authenticate() }
+        signIn = task
         defer { signingIn = false; signIn = nil }
         do {
-            let account = try store.add(authData: try await flow.run())
+            let data = try await task.value
+            guard !task.isCancelled, signIn != nil else { return }
+            let account = try store.add(authData: data)
+            pending[account.key] = nil
+            usage[account.key] = nil
             refresh()
             refreshUsage(force: true)
             if account.key == currentKey {
@@ -143,7 +223,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func cancelSignIn() { signIn?.cancel() }
+    func cancelSignIn() { signIn?.cancel(); signIn = nil }
 
     // MARK: Editing
 
@@ -153,10 +233,15 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ account: Account) {
+        guard busy == nil, !checkingForUpdates, account.key != currentKey else { return }
         guard confirm("Remove \(account.label)?",
                       "Its saved login is deleted from your Keychain. You can add it again later by signing in.",
                       ok: "Remove") else { return }
-        do { try store?.remove(account.key) } catch { errorMessage = error.localizedDescription }
+        do {
+            try store?.remove(account.key)
+            pending[account.key] = nil
+            usage[account.key] = nil
+        } catch { errorMessage = error.localizedDescription }
         refresh()
     }
 
@@ -184,7 +269,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var checkingForUpdates = false
 
     func checkForUpdates() async {
-        guard !checkingForUpdates else { return }
+        guard !checkingForUpdates, busy == nil, !signingIn else { return }
         checkingForUpdates = true
         defer { checkingForUpdates = false }
         do {
@@ -197,6 +282,8 @@ final class AppModel: ObservableObject {
                           + "Codex Switcher reopens and explains the one Keychain prompt that follows.",
                           ok: "Install and Relaunch") else { return }
             busy = "Updating…"
+            await usageTask?.value
+            if let store { try flushPending(store) }
             try await Updater.install(release)
         } catch {
             busy = nil

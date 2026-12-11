@@ -50,7 +50,7 @@ struct MenuView: View {
                             .frame(width: Self.wideButtonWidth)
                     }
                     .font(.callout)
-                    .disabled(model.busy != nil)
+                    .disabled(model.busy != nil || model.checkingForUpdates)
                 }
             }
         }
@@ -89,13 +89,13 @@ struct MenuView: View {
                     Text("Active").font(.caption).foregroundStyle(.secondary)
                 } else {
                     Button("Switch") { Task { await model.switchTo(account) } }
-                        .disabled(model.busy != nil || model.signingIn)
-                        .help("Codex restarts on this account if it's open.")
+                        .disabled(!model.usesFileStore || model.busy != nil || model.signingIn || model.checkingForUpdates)
+                        .help("If Codex is open, switching force-quits it and interrupts running tasks.")
                 }
                 Menu {
                     Button("Rename") { draftLabel = account.label; renaming = account.key }
                     Button("Remove…", role: .destructive) { model.remove(account) }
-                        .disabled(isCurrent)
+                        .disabled(isCurrent || model.busy != nil || model.checkingForUpdates)
                 } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -111,13 +111,16 @@ struct MenuView: View {
     @ViewBuilder
     private func usageView(_ state: UsageState?) -> some View {
         switch state {
-        case .loaded(let usage) where !usage.windows.isEmpty:
-            // Redraws each minute so a limit that resets while the menu is open shows 100% left.
+        case .loaded(let usage, let checkedAt, let stale) where !usage.windows.isEmpty:
+            if stale {
+                Text("Usage unavailable · Last checked \(checkedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
                     ForEach(usage.windows, id: \.seconds) { window in
                         // Shown as what's left, the way Codex shows it.
-                        let left = 100 - window.percent(at: context.date)
+                        let left = 100 - window.percent
                         GridRow {
                             Text(window.name).foregroundStyle(.secondary)
                             UsageBar(fractionLeft: left / 100)
@@ -138,8 +141,8 @@ struct MenuView: View {
                 .font(.caption2)
                 .fixedSize(horizontal: false, vertical: true)
             }
-        case .loaded:
-            Text("No usage limits reported").font(.caption2).foregroundStyle(.secondary)
+        case .loaded(_, _, let stale):
+            Text(stale ? "Usage unavailable right now." : "No usage limits reported").font(.caption2).foregroundStyle(.secondary)
         case .loading:
             Text("Checking usage…").font(.caption2).foregroundStyle(.secondary)
         case .unavailable(let reason):
@@ -151,7 +154,7 @@ struct MenuView: View {
     }
 
     private func resetText(_ date: Date, now: Date) -> String {
-        if date <= now { return "reset" }
+        if date <= now { return "awaiting refresh" }
         let style: Date.FormatStyle = Calendar.current.isDateInToday(date)
             ? .dateTime.hour().minute()
             : .dateTime.weekday(.abbreviated).hour().minute()
@@ -219,7 +222,7 @@ struct MenuView: View {
 
     private var credentialStoreWarning: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Codex keeps its login in the Keychain, so switching can't take effect. "
+            Text("Switching needs a file-based Codex login. "
                  + "Store it in a file instead? You may need to sign in to Codex once afterwards.")
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
@@ -270,7 +273,7 @@ struct MenuSettingsView: View {
                     Text(model.checkingForUpdates ? "Checking…" : "Check for Updates…")
                         .frame(width: 140)
                 }
-                .disabled(model.checkingForUpdates || model.busy != nil)
+                .disabled(model.checkingForUpdates || model.busy != nil || model.signingIn)
                 Spacer()
                 Text("Version \(Updater.currentVersion)").foregroundStyle(.secondary)
             }

@@ -8,10 +8,6 @@ struct Usage: Equatable {
         let seconds: Int             // length of the window
         let resetsAt: Date
 
-        /// Once the reset time has passed the limit is back to zero, even
-        /// before the next check comes back.
-        func percent(at now: Date) -> Double { now >= resetsAt ? 0 : percent }
-
         var name: String {
             switch seconds {
             case 0: return "Limit"
@@ -28,8 +24,16 @@ struct Usage: Equatable {
 
 enum UsageState: Equatable {
     case loading
-    case loaded(Usage)
     case unavailable(String)
+    case loaded(Usage, checkedAt: Date = Date(), stale: Bool = false)
+
+    func failed(_ error: Error) -> UsageState {
+        let reason = error as? UsageError ?? .unavailable
+        if case .unavailable = reason, case let .loaded(value, date, _) = self {
+            return .loaded(value, checkedAt: date, stale: true)
+        }
+        return .unavailable(reason.localizedDescription)
+    }
 }
 
 /// Reads usage from the same ChatGPT endpoint Codex uses.
@@ -43,19 +47,18 @@ enum UsageClient {
         return URLSession(configuration: config)
     }()
 
-    /// Fetches usage for the login in `auth` (an auth.json). When the access
-    /// token has expired and `mayRefresh` is set, it refreshes the login first
-    /// and returns the new auth.json alongside the usage, for the caller to save.
-    static func fetch(auth: Data, mayRefresh: Bool) async throws -> (Usage, Data?) {
-        let tokens = try tokensOf(auth)
-        let (status, body) = try await request(tokens)
-        if status == 401 && mayRefresh {
-            let fresh = try await refresh(auth)
-            let (status, body) = try await request(try tokensOf(fresh))
-            return (try parse(status, body), fresh)
-        }
-        if status == 401 { throw UsageError.needsCodex }
-        return (try parse(status, body), nil)
+    /// Commit any rotated login before the independent usage retry.
+    static func fetch(auth: Data, mayRefresh: Bool,
+                      send: ([String: Any]) async throws -> (Int, Data) = request,
+                      rotate: (Data) async throws -> Data = refresh,
+                      persist: @MainActor (Data) throws -> Void) async throws -> Usage {
+        let (status, body) = try await send(tokensOf(auth))
+        guard status == 401 else { return try parse(status, body) }
+        guard mayRefresh else { throw UsageError.needsCodex }
+        let fresh = try await rotate(auth)
+        try await persist(fresh)
+        let (retryStatus, retryBody) = try await send(tokensOf(fresh))
+        return try parse(retryStatus, retryBody)
     }
 
     private static func tokensOf(_ auth: Data) throws -> [String: Any] {
@@ -79,17 +82,18 @@ enum UsageClient {
         if status == 401 || status == 403 { throw UsageError.signedOut }
         guard status == 200, let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { throw UsageError.unavailable }
+        guard root.keys.contains("rate_limit") else { throw UsageError.unavailable }
         let limits = root["rate_limit"] as? [String: Any]
-        let windows = ["primary_window", "secondary_window"].compactMap { key -> Usage.Window? in
+        let windows = try ["primary_window", "secondary_window"].compactMap { key -> Usage.Window? in
             guard let w = limits?[key] as? [String: Any] else { return nil }
-            let percent = (w["used_percent"] as? NSNumber)?.doubleValue ?? 0
+            guard let percent = (w["used_percent"] as? NSNumber)?.doubleValue else { throw UsageError.unavailable }
             let seconds = (w["limit_window_seconds"] as? NSNumber)?.intValue ?? 0
             let resetsAt: Date
             if let at = (w["reset_at"] as? NSNumber)?.doubleValue, at > 0 {
                 resetsAt = Date(timeIntervalSince1970: at)
-            } else {
-                resetsAt = Date().addingTimeInterval((w["reset_after_seconds"] as? NSNumber)?.doubleValue ?? 0)
-            }
+            } else if let seconds = (w["reset_after_seconds"] as? NSNumber)?.doubleValue, seconds >= 0 {
+                resetsAt = Date().addingTimeInterval(seconds)
+            } else { throw UsageError.unavailable }
             return Usage.Window(percent: min(max(percent, 0), 100), seconds: seconds, resetsAt: resetsAt)
         }
         return Usage(windows: windows, limitReached: limits?["limit_reached"] as? Bool ?? false)
@@ -110,10 +114,12 @@ enum UsageClient {
             "scope": "openid profile email",
         ])
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 400 || status == 401 || status == 403 { throw UsageError.signedOut }
+        guard status == 200,
               let fresh = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let access = fresh["access_token"] as? String
-        else { throw UsageError.signedOut }
+        else { throw UsageError.unavailable }
         tokens["access_token"] = access
         if let id = fresh["id_token"] as? String { tokens["id_token"] = id }
         if let refresh = fresh["refresh_token"] as? String { tokens["refresh_token"] = refresh }

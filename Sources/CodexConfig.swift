@@ -8,12 +8,20 @@ enum CodexConfig {
 
     static func url(codexHome: URL) -> URL { codexHome.appendingPathComponent("config.toml") }
 
-    /// The store Codex is set to use, or nil when config.toml doesn't set one (file).
-    static func credentialStore(codexHome: URL) -> String? {
-        guard let text = try? String(contentsOf: url(codexHome: codexHome), encoding: .utf8) else { return nil }
+    private static func read(_ file: URL) throws -> String {
+        do { return try String(contentsOf: file, encoding: .utf8) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return "" }
+    }
+
+    private static func matches(_ name: Substring) -> Bool {
+        [key, "\"\(key)\"", "'\(key)'"].contains(name.trimmingCharacters(in: .whitespaces))
+    }
+
+    static func credentialStore(codexHome: URL) throws -> String? {
+        let text = try read(url(codexHome: codexHome))
         for line in topLevelLines(text) {
             let parts = line.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == key else { continue }
+            guard parts.count == 2, matches(parts[0]) else { continue }
             var value = parts[1].trimmingCharacters(in: .whitespaces)
             if let hash = value.firstIndex(of: "#") { value = String(value[..<hash]).trimmingCharacters(in: .whitespaces) }
             return value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
@@ -21,20 +29,27 @@ enum CodexConfig {
         return nil
     }
 
-    static func usesFileStore(codexHome: URL) -> Bool {
-        (credentialStore(codexHome: codexHome) ?? "file") == "file"
+    static func requireFileStore(codexHome: URL) throws {
+        guard try (credentialStore(codexHome: codexHome) ?? "file") == "file" else {
+            throw ConfigError.fileRequired
+        }
+    }
+
+    enum ConfigError: LocalizedError {
+        case fileRequired
+        var errorDescription: String? { "Use File Login before switching accounts." }
     }
 
     /// Sets `cli_auth_credentials_store = "file"` at the top of config.toml,
     /// replacing an existing top-level setting if there is one.
     static func useFileStore(codexHome: URL) throws {
         let file = url(codexHome: codexHome)
-        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let text = try read(file)
         let setting = "\(key) = \"file\""
         var lines = text.components(separatedBy: "\n")
         let firstTable = lines.firstIndex { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") } ?? lines.count
         if let existing = lines[..<firstTable].firstIndex(where: {
-            $0.split(separator: "=", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) == key
+            $0.split(separator: "=", maxSplits: 1).first.map(matches) == true
         }) {
             lines[existing] = setting
         } else {

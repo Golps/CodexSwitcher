@@ -68,6 +68,8 @@ Meters show **the percentage left**, not the percentage used. Green changes to o
 | **not started** | The app treats a window with 100% remaining as not started |
 | **resets …** | The reset time reported for that window |
 
+If a check fails, the menu marks the last known reading with its check time. A passed reset time stays pending until a fresh reading arrives. Expired sign-ins show a recovery message.
+
 Usage is requested when the menu opens, with a minimum five-second interval between checks. While the menu stays open, it refreshes every 30 seconds. These values depend on OpenAI’s account and usage interfaces and may change if those interfaces change.
 
 ## Privacy and account storage
@@ -88,6 +90,8 @@ Because Codex Switcher manages account credentials, only run builds and source y
 
 **Codex uses Keychain login instead of a file.** The menu offers **Use File Login** when it detects this configuration. You may need to sign in to Codex again afterward.
 
+**An update cannot be verified.** The updater checks the app identity, version, Apple Silicon support, signature and signing certificate before replacing the installed copy. Ad-hoc builds and changes of signing certificate require a trusted manual installation. If the new app cannot reopen, quit it and restore the previous copy from the Trash.
+
 **A terminal or editor still uses the old account.** Restart that session. Switching the desktop app does not change the credentials already loaded by another running session.
 
 **Usage says the sign-in expired.** For the active account, open Codex to refresh its login. For another saved account, remove it and add it again.
@@ -107,6 +111,8 @@ Install Apple’s Command Line Tools, then:
 ```
 
 There are no third-party runtime dependencies. Local builds are ad-hoc signed unless `SIGN_IDENTITY` selects a certificate already available in your Keychain. Set `SDKROOT` to an installed compatible macOS SDK if needed.
+
+Run the native account regression checks with `bash scripts/check-accounts.sh`. The checks use synthetic logins, a temporary directory, an in-memory vault and a mock Codex process. They do not open the desktop app, contact OpenAI or write to the login Keychain.
 
 Run the native settings check:
 

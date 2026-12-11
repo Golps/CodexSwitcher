@@ -23,76 +23,80 @@ final class AccountStore {
     }
     private struct Vault: Codable {
         var accounts: [Saved] = []
-        /// The last ~/.codex/auth.json this app replaced, in case it wasn't saved anywhere else.
-        var previousAuth: Data?
     }
     private var vault = Vault()
-    private var unsaved = false
+    private let readVault: () throws -> Data?
+    private let writeVault: (Data) throws -> Void
 
-    init() throws {
-        if let custom = ProcessInfo.processInfo.environment["CODEX_HOME"], !custom.isEmpty {
-            codexHome = URL(fileURLWithPath: custom)
-        } else {
-            codexHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-        }
-        if let data = try Keychain.read() { vault = try JSONDecoder().decode(Vault.self, from: data) }
+    convenience init() throws {
+        let custom = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? ""
+        let home = custom.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+                                  : URL(fileURLWithPath: custom)
+        try self.init(home: home, read: { try Keychain.read() }, write: { try Keychain.write($0) })
+    }
+
+    init(home: URL, read: @escaping () throws -> Data?, write: @escaping (Data) throws -> Void) throws {
+        codexHome = home
+        readVault = read
+        writeVault = write
+        // Decoding ignores the obsolete previousAuth backup. The next write drops it.
+        if let data = try read() { vault = try JSONDecoder().decode(Vault.self, from: data) }
     }
 
     // MARK: Current login
 
-    /// Reads ~/.codex/auth.json, saves it (Codex refreshes tokens in place, so
-    /// this keeps the stored copy current) and returns its account key.
-    /// Returns nil when nobody is signed in or the login isn't a ChatGPT one.
-    @discardableResult
-    func syncCurrent() throws -> String? {
-        guard let data = try? Data(contentsOf: activeAuthURL),
-              let identity = try? AuthFile.identity(of: data) else { return nil }
-        try save(authData: data, identity: identity)
-        return identity.key
+    struct Login {
+        let identity: AuthIdentity
+        let data: Data
     }
 
-    /// Replaces ~/.codex/auth.json with the saved login for `key`, and keeps the
-    /// outgoing login (with whatever tokens Codex last refreshed) in memory.
-    /// Only the file is written here, so Codex can be reopened straight away;
-    /// call `saveChanges()` afterwards to write the Keychain.
+    func currentLogin() throws -> Login? {
+        let data: Data
+        do { data = try Data(contentsOf: activeAuthURL) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        return Login(identity: try AuthFile.identity(of: data), data: data)
+    }
+
+    @discardableResult
+    func syncCurrent() throws -> Login? {
+        guard let login = try currentLogin() else { return nil }
+        try save(authData: login.data, identity: login.identity)
+        return login
+    }
+
+    /// Never overwrite an unreadable or unsupported login. Persist any rotation
+    /// that happened while Codex was closing before replacing the file.
     func activate(_ key: String) throws {
-        guard let saved = vault.accounts.first(where: { $0.account.key == key }) else { return }
-        let previous = try? Data(contentsOf: activeAuthURL)
+        try CodexConfig.requireFileStore(codexHome: codexHome)
+        guard let saved = vault.accounts.first(where: { $0.account.key == key }),
+              try AuthFile.identity(of: saved.auth).key == key else { throw StoreError.changed }
+        let outgoing = try syncCurrent()
+        if let outgoing {
+            if outgoing.identity.key == key { return }
+            guard let data = try readVault(),
+                  try JSONDecoder().decode(Vault.self, from: data).accounts.contains(where: {
+                      $0.account.key == outgoing.identity.key && $0.auth == outgoing.data
+                  }) else { throw StoreError.notSaved }
+        }
         try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        guard try currentLogin()?.data == outgoing?.data else { throw StoreError.changed }
         try Self.writePrivate(saved.auth, to: activeAuthURL)
-
-        guard let previous else { return }
-        vault.previousAuth = previous
-        if let identity = try? AuthFile.identity(of: previous),
-           let index = vault.accounts.firstIndex(where: { $0.account.key == identity.key }) {
-            vault.accounts[index].auth = previous
-        }
-        unsaved = true
     }
 
-    /// Writes changes from `activate` to the Keychain.
-    func saveChanges() throws {
-        guard unsaved else { return }
-        try persist()
-    }
-
-    // MARK: Usage
-
-    /// The login to read usage with: auth.json for the account Codex is using
-    /// (Codex keeps that one fresh), the saved copy for every other account.
-    func authForUsage(_ key: String, isCurrent: Bool) -> Data? {
-        if isCurrent { return try? Data(contentsOf: activeAuthURL) }
+    func authForUsage(_ key: String, current: Login?) -> Data? {
+        if current?.identity.key == key { return current?.data }
         return vault.accounts.first(where: { $0.account.key == key })?.auth
     }
 
-    /// Saves tokens refreshed while reading usage for an account that isn't
-    /// in use, so its next switch starts with a working login.
-    func saveRefreshed(_ auth: Data, for key: String) throws {
-        guard (try? AuthFile.identity(of: auth))?.key == key,
-              let index = vault.accounts.firstIndex(where: { $0.account.key == key }) else { return }
-        vault.accounts[index].auth = auth
-        try persist()
+    func saveRefreshed(_ auth: Data, for key: String, replacing original: Data) throws {
+        guard try AuthFile.identity(of: auth).key == key,
+              let index = vault.accounts.firstIndex(where: { $0.account.key == key }),
+              vault.accounts[index].auth == original,
+              try currentLogin()?.identity.key != key else { throw StoreError.changed }
+        var updated = vault
+        updated.accounts[index].auth = auth
+        try persist(updated)
     }
 
     // MARK: Editing
@@ -105,13 +109,16 @@ final class AccountStore {
     func rename(_ key: String, to label: String) throws {
         guard let index = vault.accounts.firstIndex(where: { $0.account.key == key }) else { return }
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        vault.accounts[index].account.label = trimmed.isEmpty ? vault.accounts[index].account.email : trimmed
-        try persist()
+        var updated = vault
+        updated.accounts[index].account.label = trimmed.isEmpty ? vault.accounts[index].account.email : trimmed
+        try persist(updated)
     }
 
     func remove(_ key: String) throws {
-        vault.accounts.removeAll { $0.account.key == key }
-        try persist()
+        guard try currentLogin()?.identity.key != key else { throw StoreError.changed }
+        var updated = vault
+        updated.accounts.removeAll { $0.account.key == key }
+        try persist(updated)
     }
 
     // MARK: Private
@@ -124,21 +131,33 @@ final class AccountStore {
             if !identity.email.isEmpty { saved.account.email = identity.email }
             if !identity.plan.isEmpty { saved.account.plan = identity.plan }
             if saved.auth != vault.accounts[index].auth || saved.account != vault.accounts[index].account {
-                vault.accounts[index] = saved
-                try persist()
+                var updated = vault
+                updated.accounts[index] = saved
+                try persist(updated)
             }
             return saved.account
         }
         let label = identity.email.isEmpty ? "Account \(vault.accounts.count + 1)" : identity.email
         let account = Account(key: identity.key, label: label, email: identity.email, plan: identity.plan)
-        vault.accounts.append(Saved(account: account, auth: authData))
-        try persist()
+        var updated = vault
+        updated.accounts.append(Saved(account: account, auth: authData))
+        try persist(updated)
         return account
     }
 
-    private func persist() throws {
-        try Keychain.write(try JSONEncoder().encode(vault))
-        unsaved = false
+    private func persist(_ updated: Vault) throws {
+        try writeVault(JSONEncoder().encode(updated))
+        vault = updated
+    }
+
+    enum StoreError: LocalizedError {
+        case changed, notSaved
+        var errorDescription: String? {
+            switch self {
+            case .changed: return "The login changed. Reopen the menu and try again."
+            case .notSaved: return "Couldn't verify the saved login. Codex's login file was left unchanged."
+            }
+        }
     }
 
     /// Writes a 0600 temp file next to the target, then renames it into place

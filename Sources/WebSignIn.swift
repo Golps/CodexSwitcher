@@ -51,7 +51,20 @@ final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
 
     func run() async throws -> Data {
         defer { stop() }
-        let code: String = try await withCheckedThrowingContinuation { continuation in
+        let code = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await waitForCode()
+        } onCancel: {
+            Task { @MainActor in self.finish(.failure(CancellationError())) }
+        }
+        try Task.checkCancellation()
+        let data = try await exchange(code: code)
+        try Task.checkCancellation()
+        return data
+    }
+
+    private func waitForCode() async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             do { try startListener() } catch {
                 finish(.failure(SignInError.portBusy))
@@ -68,10 +81,7 @@ final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
             self.session = session
             if !session.start() { finish(.failure(SignInError.couldNotOpen)) }
         }
-        return try await exchange(code: code)
     }
-
-    func cancel() { finish(.failure(CancellationError())) }
 
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         anchor
@@ -96,26 +106,54 @@ final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
 
     private func handle(_ connection: NWConnection) {
         connection.start(queue: .main)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
-            Task { @MainActor in
-                let request = String(decoding: data ?? Data(), as: UTF8.self)
-                let target = request.split(separator: " ").dropFirst().first.map(String.init) ?? ""
-                let url = URLComponents(string: "http://127.0.0.1\(target)")
-                let query = Dictionary((url?.queryItems ?? []).map { ($0.name, $0.value ?? "") },
-                                       uniquingKeysWith: { first, _ in first })
+        receiveLine(connection, buffer: Data())
+    }
 
-                guard url?.path == "/auth/callback" else {
-                    self.respond(connection, status: "404 Not Found", message: "Not found.")
+    enum Callback: Equatable {
+        case unrelated, invalid, rejected, accepted(String)
+    }
+
+    static func callback(_ line: String, expected: String) -> Callback {
+        let fields = line.split(separator: " ")
+        guard fields.count == 3, fields[0] == "GET", fields[1].hasPrefix("/"),
+              let url = URLComponents(string: "http://127.0.0.1\(fields[1])"),
+              url.path == "/auth/callback" else { return .unrelated }
+        let items = url.queryItems ?? []
+        let states = items.filter { $0.name == "state" }
+        guard states.count == 1, states[0].value == expected else { return .invalid }
+        if items.contains(where: { $0.name == "error" }) { return .rejected }
+        let codes = items.filter { $0.name == "code" }
+        guard codes.count == 1, let code = codes[0].value, !code.isEmpty else { return .invalid }
+        return .accepted(code)
+    }
+
+    static func requestLine(_ data: Data) -> String? {
+        guard let end = data.range(of: Data("\r\n".utf8)) else { return nil }
+        return String(decoding: data[..<end.lowerBound], as: UTF8.self)
+    }
+
+    private func receiveLine(_ connection: NWConnection, buffer: Data) {
+        let limit = 16_384
+        connection.receive(minimumIncompleteLength: 1, maximumLength: limit - buffer.count) { data, _, done, error in
+            Task { @MainActor in
+                guard self.continuation != nil, let data, !data.isEmpty else { connection.cancel(); return }
+                let bytes = buffer + data
+                guard let line = Self.requestLine(bytes) else {
+                    guard !done, error == nil, bytes.count < limit else { connection.cancel(); return }
+                    self.receiveLine(connection, buffer: bytes)
                     return
                 }
-                if let error = query["error"] {
+                switch Self.callback(line, expected: self.state) {
+                case .unrelated:
+                    self.respond(connection, status: "404 Not Found", message: "Not found.")
+                case .invalid:
+                    self.respond(connection, status: "400 Bad Request", message: "This sign-in link is invalid. Start again from Codex Switcher.")
+                case .rejected:
                     self.respond(connection, status: "200 OK", message: "Sign-in didn't finish. You can close this window.")
-                    self.finish(.failure(SignInError.rejected(query["error_description"] ?? error)))
-                } else if query["state"]?.hasPrefix(self.state) == true, let code = query["code"], !code.isEmpty {
-                    self.respond(connection, status: "200 OK", message: "Signed in. You can close this window.")
+                    self.finish(.failure(SignInError.rejected))
+                case .accepted(let code):
+                    self.respond(connection, status: "200 OK", message: "Return to Codex Switcher to finish signing in.")
                     self.finish(.success(code))
-                } else {
-                    self.respond(connection, status: "400 Bad Request", message: "This sign-in link has expired. Start again from Codex Switcher.")
                 }
             }
         }
@@ -161,11 +199,11 @@ final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let tokens = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tokens = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let idToken = tokens["id_token"] as? String,
               let accessToken = tokens["access_token"] as? String,
               let refreshToken = tokens["refresh_token"] as? String
-        else { throw SignInError.rejected(String(decoding: data.prefix(300), as: UTF8.self)) }
+        else { throw SignInError.rejected }
 
         // Same layout Codex writes to ~/.codex/auth.json after `codex login`.
         let auth: [String: Any] = [
@@ -192,7 +230,7 @@ final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
 enum SignInError: LocalizedError {
     case portBusy
     case couldNotOpen
-    case rejected(String)
+    case rejected
 
     var errorDescription: String? {
         switch self {
@@ -200,8 +238,8 @@ enum SignInError: LocalizedError {
             return "Another sign-in is already running (Codex may be signing in). Finish or close it, then try again."
         case .couldNotOpen:
             return "Couldn't open the sign-in window. Try again."
-        case .rejected(let detail):
-            return "OpenAI didn't accept the sign-in. \(detail)"
+        case .rejected:
+            return "Sign-in didn't finish. Please try again."
         }
     }
 }

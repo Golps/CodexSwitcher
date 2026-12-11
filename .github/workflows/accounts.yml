@@ -1,0 +1,22 @@
+name: Account regression tests
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  accounts:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Type-check the menu and app
+        run: xcrun swiftc -parse-as-library -typecheck -target arm64-apple-macos13.0 Sources/*.swift
+      - name: Exercise account and update flows with fixtures
+        run: bash scripts/check-accounts.sh
