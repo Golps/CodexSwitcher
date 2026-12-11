@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/Golps/CodexSwitcher/releases/latest"><strong>Download for macOS →</strong></a><br>
-  Apple Silicon · macOS 13 or later · Version 1.0
+  Apple Silicon · macOS 13 or later · Version 1.0.3
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@ Add each account once, then choose **Switch** from the menu bar. Codex Switcher 
 
 The current release uses a self-signed certificate and is not notarized by Apple. macOS may require you to approve opening it in **System Settings → Privacy & Security**. Only approve a download you trust.
 
-If an existing installation reports a higher version number, install this fresh 1.0 release manually; the update checker does not offer downgrades.
+If an existing installation reports a higher version number, install this release manually; the update checker does not offer downgrades.
 
 ## Use
 
