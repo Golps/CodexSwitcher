@@ -142,7 +142,13 @@ python3 scripts/check-privacy.py PATH_TO_PUBLICATION_DIRECTORY --require-gitleak
 
 For a fresh Git repository, also pass `--git-metadata`. The check rejects private working files, user-home paths, personal email providers, known credential patterns, and unapproved Git identities. Gitleaks adds credential detection. Manual review is still required for images, metadata, and sensitive context that pattern matching cannot recognize.
 
-The release workflow builds and validates the app before publishing. Release-signing credentials belong in GitHub Actions secrets, never in source or release assets.
+### Upgrade verification
+
+Every publication through the Build workflow (release commit on main, version tag, or manual release) requires a successful **Verify saved accounts across upgrade** job. Use a version higher than the latest stable release. Keep the previous tag and its signed `CodexSwitcher.dmg` available. Signing credentials belong in GitHub Actions secrets.
+
+A separate read-only macOS runner checks both signed images and their signing certificates. It seeds four synthetic accounts in a disposable Keychain and a temporary Codex home. It compiles the previous tag’s updater with two test inputs, the location of the signed prior app and a loopback feed serving the unpublished DMG. The check exercises discovery, installation and relaunch, then uses the candidate account store to verify the active login, vault bytes and each account before and after switching, rewriting and reopening. It does not automate menu clicks, approve Keychain prompts or sign in to OpenAI.
+
+Publication checks the tested DMG’s SHA-256 and the latest stable tag again. If the baseline changes, rerun verification. If storage, signing or updater interfaces change, review the failed check and update the fixtures or migration before publishing. The workflow does not publish when it cannot verify the upgrade.
 
 ### Source layout
 
@@ -150,7 +156,7 @@ The release workflow builds and validates the app before publishing. Release-sig
 | --- | --- |
 | `Sources/` | Application, account handling, usage, updater, and menu views |
 | `Resources/` | Application metadata and icon |
-| `Tests/` | Native settings checks and isolated screenshot fixture |
+| `Tests/` | Account regression, upgrade and settings checks, and isolated screenshot fixture |
 | `scripts/` | Build, screenshot rendering, and publication privacy checks |
 | `assets/` | Editable icons and synthetic README screenshots |
 

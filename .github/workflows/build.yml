@@ -79,9 +79,55 @@ jobs:
         with:
           name: CodexSwitcher
           path: build/CodexSwitcher.dmg
-  publish:
+  upgrade:
+    name: Verify saved accounts across upgrade
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || inputs.version != '' || (github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v'))
+    runs-on: macos-15
+    timeout-minutes: 12
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      digest: ${{ steps.verify.outputs.digest }}
+      baseline: ${{ steps.verify.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodexSwitcher
+          path: build
+      - name: Check release target and resolve latest stable release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ "$VERSION" = "main" ]; then
+            VERSION="v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+            test "$COMMIT_MESSAGE" = "Release $VERSION"
+          fi
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          test "$VERSION" = "v$APP_VERSION"
+          [[ "$VERSION" =~ ^v[0-9]+(\.[0-9]+)*$ ]]
+          if git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$GITHUB_SHA"
+            if gh release view "$VERSION" >/dev/null 2>&1; then
+              echo "This commit already has a release; preserving its reviewed assets."
+              exit 0
+            fi
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/baseline.json"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Test installation, relaunch and account preservation
+        id: verify
+        if: steps.resolve.outputs.version != ''
+        run: bash Tests/Upgrade/check.sh
+  publish:
+    needs: upgrade
+    if: needs.upgrade.result == 'success' && needs.upgrade.outputs.version != ''
     runs-on: macos-15
     permissions:
       contents: write
@@ -94,23 +140,16 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version || github.ref_name }}
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          VERSION: ${{ needs.upgrade.outputs.version }}
+          VERIFIED_DIGEST: ${{ needs.upgrade.outputs.digest }}
+          VERIFIED_BASELINE: ${{ needs.upgrade.outputs.baseline }}
         run: |
-          if [ "$VERSION" = "main" ]; then
-            VERSION="v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
-            test "$COMMIT_MESSAGE" = "Release $VERSION"
-          fi
-          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
-          test "$VERSION" = "v$APP_VERSION"
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq '.object.sha')"
-            TAG_TYPE="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq '.object.type')"
-            if [ "$TAG_TYPE" = tag ]; then
-              TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_SHA" --jq '.object.sha')"
-            fi
-            test "$TAG_SHA" = "$GITHUB_SHA"
-            echo "This commit already has a release; preserving its reviewed assets."
-            exit 0
-          fi
+          # Publish only the exact image tested against the current stable version.
+          [[ "$VERIFIED_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "$VERIFIED_DIGEST  build/CodexSwitcher.dmg" | shasum -a 256 -c -
+          LATEST="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          test -n "$VERIFIED_BASELINE" && test "$LATEST" = "$VERIFIED_BASELINE" || {
+            echo "Latest release changed during verification. Run the upgrade check again."
+            exit 1
+          }
           gh release create "$VERSION" build/CodexSwitcher.dmg --target "$GITHUB_SHA" --title "Codex Switcher $VERSION" --generate-notes
