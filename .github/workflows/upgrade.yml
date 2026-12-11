@@ -1,0 +1,17 @@
+name: Check the 1.0.2 to 1.0.3 upgrade
+on:
+  push:
+    branches: [verify/v1.0.2-to-v1.0.3]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify public disk images, update and synthetic Keychain vault
+        run: bash Tests/Upgrade/check.sh
