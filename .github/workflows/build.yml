@@ -1,15 +1,7 @@
-name: Build
-
+name: Upgrade rehearsal
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version to publish, like v1.0"
-        required: true
+    branches: [ci/upgrade-gate]
 
 permissions:
   contents: read
@@ -63,6 +55,8 @@ jobs:
         run: |
           xcrun swiftc -D DEBUG -parse-as-library -target arm64-apple-macos13.0 -o "$RUNNER_TEMP/check-settings" Sources/SettingsFooter.swift Sources/StatusPanelWindow.swift Tests/SettingsLayout.swift
           "$RUNNER_TEMP/check-settings"
+      - name: Set a rehearsal version only on the disposable runner
+        run: /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 1.0.4' Resources/Info.plist
       - name: Build app and disk image
         run: ./scripts/build.sh --dmg
       - name: Check the app bundle
@@ -78,23 +72,54 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: CodexSwitcher
+          retention-days: 1
           path: build/CodexSwitcher.dmg
-  publish:
+  upgrade:
+    name: Verify saved accounts across upgrade
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.version != '' || (github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v'))
+    runs-on: macos-15
+    timeout-minutes: 12
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+      baseline: ${{ steps.verify.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodexSwitcher
+          path: build
+      - name: Set a rehearsal version only on the disposable runner
+        run: /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 1.0.4' Resources/Info.plist
+      - name: Resolve latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/baseline.json"
+      - name: Test installation, relaunch and account preservation
+        id: verify
+        run: bash Tests/Upgrade/check.sh
+  publish:
+    needs: upgrade
+    if: needs.upgrade.result == 'success'
     runs-on: macos-15
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: CodexSwitcher
           path: build
-      - name: Publish release
+      - name: Set a rehearsal version only on the disposable runner
+        run: /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 1.0.4' Resources/Info.plist
+      - name: Validate handoff without publishing
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version || github.ref_name }}
+          VERSION: v1.0.4
+          VERIFIED_DIGEST: ${{ needs.upgrade.outputs.digest }}
+          VERIFIED_BASELINE: ${{ needs.upgrade.outputs.baseline }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           if [ "$VERSION" = "main" ]; then
@@ -113,4 +138,48 @@ jobs:
             echo "This commit already has a release; preserving its reviewed assets."
             exit 0
           fi
-          gh release create "$VERSION" build/CodexSwitcher.dmg --target "$GITHUB_SHA" --title "Codex Switcher $VERSION" --generate-notes
+          # Publish only the exact image tested against the current stable version.
+          [[ "$VERIFIED_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "$VERIFIED_DIGEST  build/CodexSwitcher.dmg" | shasum -a 256 -c -
+          LATEST="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          test -n "$VERIFIED_BASELINE" && test "$LATEST" = "$VERIFIED_BASELINE" || {
+            echo "Latest release changed during verification. Run the upgrade check again."
+            exit 1
+          }
+          echo 'PASS verified artifact and baseline. No release published.'
+
+  replay:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stage the existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v1.0.2" > "$RUNNER_TEMP/baseline.json"
+          gh release download v1.0.3 -p CodexSwitcher.dmg -D build
+          echo "6cd85820511aec0cfdeda30a6e9979dd705f6d9018dcb732dc8a6dea3c839597  build/CodexSwitcher.dmg" | shasum -a 256 -c -
+      - name: Replay signed v1.0.2 to v1.0.3 and check a changed label is rejected
+        run: |
+          # Re-run the same verifier after deliberately changing one synthetic label in the temporary vault.
+          python3 - <<'PY'
+          from pathlib import Path
+          file = Path("Tests/Upgrade/VaultProbe.swift")
+          code = file.read_text()
+          target = "let initial = try store.currentLogin()"
+          assert code.count(target) == 1
+          file.write_text(code.replace(target, 'if CommandLine.arguments.last == "change" { try store.rename(identities[0].key, to: "Changed"); try Next.Keychain.read()!.write(to: before); return }\n        ' + target))
+          PY
+          cat >> Tests/Upgrade/check.sh <<'SH'
+          ./vault-probe change
+          if ./vault-probe verify > "$scratch/result.log" 2>&1; then
+              echo "Missed changed label"; exit 1
+          fi
+          grep -q 'Precondition failed' "$scratch/result.log"
+          echo "PASS unexpected change to synthetic account data prevented verification"
+          SH
+          bash Tests/Upgrade/check.sh
