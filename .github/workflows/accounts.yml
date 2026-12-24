@@ -20,3 +20,16 @@ jobs:
         run: xcrun swiftc -parse-as-library -typecheck -target arm64-apple-macos13.0 Sources/*.swift
       - name: Exercise account and update flows with fixtures
         run: bash scripts/check-accounts.sh
+      - name: Render menu
+        if: always()
+        run: |
+          ./scripts/capture-screenshots.sh
+          mkdir -p out && cp -R assets/screenshots out/normal
+          sed -i '' 's/^    init() {/    init() { defer { usage["demo-work"] = .expired; availableUpdate = "1.0.5" }/' Tests/ScreenshotFixture.swift
+          ./scripts/capture-screenshots.sh
+          cp -R assets/screenshots out/attention
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: menus
+          path: out
