@@ -17,8 +17,8 @@ enum CodexSwitcherApp {
 
 struct MenuView: View {
     @ObservedObject var model: AppModel
-    @State private var renaming: String?
     @State private var draftLabel = ""
+    @FocusState private var nameFocused: Bool
     @ObservedObject var settingsPresentation: SettingsPresentation
 
     var body: some View {
@@ -27,6 +27,7 @@ struct MenuView: View {
 
             if !model.usesFileStore { credentialStoreWarning }
             if let message = model.errorMessage { errorBanner(message) }
+            if let version = model.availableUpdate { updateNotice(version) }
 
             if model.accounts.isEmpty && !model.signingIn {
                 Text("Add each ChatGPT account once. After that, switching is one click.")
@@ -59,6 +60,9 @@ struct MenuView: View {
         .onReceive(model.objectWillChange) { _ in
             settingsPresentation.layoutInvalidated.send()
         }
+        .onReceive(settingsPresentation.$renaming.dropFirst()) { _ in
+            settingsPresentation.layoutInvalidated.send()
+        }
     }
 
     // MARK: Rows
@@ -71,12 +75,14 @@ struct MenuView: View {
                 Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    if renaming == account.key {
+                    if settingsPresentation.renaming == account.key {
                         TextField("Name", text: $draftLabel)
                             .textFieldStyle(.roundedBorder)
+                            .focused($nameFocused)
+                            .onAppear { nameFocused = true }
                             .onSubmit {
                                 model.rename(account, to: draftLabel)
-                                renaming = nil
+                                settingsPresentation.renaming = nil
                             }
                     } else {
                         Text(account.label).lineLimit(1).truncationMode(.middle)
@@ -90,10 +96,10 @@ struct MenuView: View {
                 } else {
                     Button("Switch") { Task { await model.switchTo(account) } }
                         .disabled(!model.usesFileStore || model.busy != nil || model.signingIn || model.checkingForUpdates)
-                        .help("If Codex is open, switching force-quits it and interrupts running tasks.")
+                        .help("If the ChatGPT desktop app is open, switching force-quits it and stops running tasks.")
                 }
                 Menu {
-                    Button("Rename") { draftLabel = account.label; renaming = account.key }
+                    Button("Rename") { draftLabel = account.label; settingsPresentation.renaming = account.key }
                     Button("Remove…", role: .destructive) { model.remove(account) }
                         .disabled(isCurrent || model.busy != nil || model.checkingForUpdates)
                 } label: { Image(systemName: "ellipsis") }
@@ -101,7 +107,7 @@ struct MenuView: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
             }
-            usageView(model.usage[account.key])
+            usageView(model.usage[account.key], for: account)
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8)
@@ -109,7 +115,7 @@ struct MenuView: View {
     }
 
     @ViewBuilder
-    private func usageView(_ state: UsageState?) -> some View {
+    private func usageView(_ state: UsageState?, for account: Account) -> some View {
         switch state {
         case .loaded(let usage, let checkedAt, let stale) where !usage.windows.isEmpty:
             if stale {
@@ -127,8 +133,7 @@ struct MenuView: View {
                                 .frame(width: 90, height: 5)
                             Text("\(Int(left.rounded()))% left").monospacedDigit()
                                 .gridColumnAlignment(.trailing)
-                            if left >= 100 {
-                                // An unused limit's clock only starts with the first Codex message.
+                            if !window.started {
                                 Label("not started", systemImage: "play.circle")
                                     .foregroundStyle(.secondary)
                                     .help("This limit's timer hasn't started. It begins with your first Codex message on this account.")
@@ -145,6 +150,16 @@ struct MenuView: View {
             Text(stale ? "Usage unavailable right now." : "No usage limits reported").font(.caption2).foregroundStyle(.secondary)
         case .loading:
             Text("Checking usage…").font(.caption2).foregroundStyle(.secondary)
+        case .expired:
+            HStack {
+                Text(UsageError.signedOut.localizedDescription).font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                if account.key != model.currentKey {
+                    Button("Sign In Again…") { Task { await model.signInAgain(account) } }
+                        .controlSize(.small)
+                        .disabled(model.busy != nil || model.signingIn || model.checkingForUpdates)
+                }
+            }
         case .unavailable(let reason):
             Text(reason).font(.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -210,7 +225,7 @@ struct MenuView: View {
     private var signInPanel: some View {
         HStack(spacing: 6) {
             ProgressView().controlSize(.small)
-            Text("Sign in with the account you want to add in the window that opened.")
+            Text("Sign in with the account you want in the window that opened.")
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer()
@@ -230,6 +245,16 @@ struct MenuView: View {
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.15)))
+    }
+
+    private func updateNotice(_ version: String) -> some View {
+        HStack {
+            Text("Version \(version) is available.").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button("Update…") { Task { await model.checkForUpdates() } }
+                .controlSize(.small)
+                .disabled(model.checkingForUpdates || model.busy != nil || model.signingIn)
+        }
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -277,6 +302,10 @@ struct MenuSettingsView: View {
                 Spacer()
                 Text("Version \(Updater.currentVersion)").foregroundStyle(.secondary)
             }
+            Toggle("Ask Before Interrupting Codex", isOn: Binding(get: { model.asksBeforeSwitching },
+                                                                  set: { model.setAsksBeforeSwitching($0) }))
+                .toggleStyle(.checkbox)
+                .help("Confirm before a switch force-quits the desktop app or leaves a terminal session on the old account.")
             HStack {
                 Toggle("Open at Login", isOn: Binding(get: { model.opensAtLogin },
                                                       set: { model.setOpensAtLogin($0) }))

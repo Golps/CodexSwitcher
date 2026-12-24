@@ -29,14 +29,16 @@ final class AppModel: ObservableObject {
     @Published var usesFileStore = true
     @Published var opensAtLogin = false
     @Published var checkingForUpdates = false
+    @Published var asksBeforeSwitching = true
+    @Published var availableUpdate: String?
     @Published var usage: [String: UsageState] = [:]
 
     init() {
         let now = Date()
         func sample(_ short: Double, _ weekly: Double) -> UsageState {
             .loaded(Usage(windows: [
-                .init(percent: short, seconds: 18_000, resetsAt: now.addingTimeInterval(7_200)),
-                .init(percent: weekly, seconds: 604_800, resetsAt: now.addingTimeInterval(172_800)),
+                .init(percent: short, seconds: 18_000, resetsAt: now.addingTimeInterval(7_200), started: short > 0),
+                .init(percent: weekly, seconds: 604_800, resetsAt: now.addingTimeInterval(172_800), started: weekly > 0),
             ], limitReached: false))
         }
         usage = ["demo-personal": sample(16, 38), "demo-work": sample(54, 82),
@@ -45,6 +47,8 @@ final class AppModel: ObservableObject {
 
     func switchTo(_ account: Account) async {}
     func addAccount() async {}
+    func signInAgain(_ account: Account) async {}
+    func setAsksBeforeSwitching(_ value: Bool) {}
     func cancelSignIn() {}
     func rename(_ account: Account, to label: String) {}
     func remove(_ account: Account) {}

@@ -11,7 +11,8 @@ source = Path('Sources/CodexSwitcherApp.swift').read_text()
 Path('work/screenshots/MenuViews.swift').write_text(
     'import AppKit\nimport SwiftUI\n\n' + source[source.index('struct MenuView: View'):])
 usage = Path('Sources/Usage.swift').read_text()
-Path('work/screenshots/UsageTypes.swift').write_text(usage[:usage.index('/// Reads usage')])
+Path('work/screenshots/UsageTypes.swift').write_text(
+    usage[:usage.index('/// Reads usage')] + usage[usage.index('enum UsageError'):])
 PY
 xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 \
     -sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}" \

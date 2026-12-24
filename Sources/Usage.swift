@@ -7,6 +7,8 @@ struct Usage: Equatable {
         let percent: Double          // 0–100
         let seconds: Int             // length of the window
         let resetsAt: Date
+        /// An unused window's clock only starts with the first Codex message.
+        var started = true
 
         var name: String {
             switch seconds {
@@ -24,6 +26,7 @@ struct Usage: Equatable {
 
 enum UsageState: Equatable {
     case loading
+    case expired
     case unavailable(String)
     case loaded(Usage, checkedAt: Date = Date(), stale: Bool = false)
 
@@ -32,6 +35,7 @@ enum UsageState: Equatable {
         if case .unavailable = reason, case let .loaded(value, date, _) = self {
             return .loaded(value, checkedAt: date, stale: true)
         }
+        if case .signedOut = reason { return .expired }
         return .unavailable(reason.localizedDescription)
     }
 }
@@ -79,7 +83,9 @@ enum UsageClient {
     }
 
     private static func parse(_ status: Int, _ body: Data) throws -> Usage {
-        if status == 401 || status == 403 { throw UsageError.signedOut }
+        // Only 401 means the login is bad. A 403 can be a network block or a
+        // workspace rule, which signing in again wouldn't fix.
+        if status == 401 { throw UsageError.signedOut }
         guard status == 200, let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { throw UsageError.unavailable }
         guard root.keys.contains("rate_limit") else { throw UsageError.unavailable }
@@ -88,15 +94,33 @@ enum UsageClient {
             guard let w = limits?[key] as? [String: Any] else { return nil }
             guard let percent = (w["used_percent"] as? NSNumber)?.doubleValue else { throw UsageError.unavailable }
             let seconds = (w["limit_window_seconds"] as? NSNumber)?.intValue ?? 0
+            let untilReset = (w["reset_after_seconds"] as? NSNumber)?.doubleValue
             let resetsAt: Date
             if let at = (w["reset_at"] as? NSNumber)?.doubleValue, at > 0 {
                 resetsAt = Date(timeIntervalSince1970: at)
-            } else if let seconds = (w["reset_after_seconds"] as? NSNumber)?.doubleValue, seconds >= 0 {
-                resetsAt = Date().addingTimeInterval(seconds)
+            } else if let untilReset, untilReset >= 0 {
+                resetsAt = Date().addingTimeInterval(untilReset)
             } else { throw UsageError.unavailable }
-            return Usage.Window(percent: min(max(percent, 0), 100), seconds: seconds, resetsAt: resetsAt)
+            // Usage arrives as a whole percent, so 0 can still be a running window.
+            // An unused one always has its full length left.
+            let remaining = untilReset ?? resetsAt.timeIntervalSinceNow
+            let started = percent > 0 || (remaining > 0 && remaining < Double(seconds) - 60)
+            return Usage.Window(percent: min(max(percent, 0), 100), seconds: seconds, resetsAt: resetsAt, started: started)
         }
         return Usage(windows: windows, limitReached: limits?["limit_reached"] as? Bool ?? false)
+    }
+
+    /// Whether OpenAI refused the login itself, by the same rules Codex uses.
+    /// Anything else (a block, an outage) is worth trying again later.
+    static func refreshRejected(_ status: Int, _ body: Data) -> Bool {
+        if status == 401 { return true }
+        let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let code = ((root?["error"] as? [String: Any])?["code"] ?? root?["error"] ?? root?["code"]) as? String
+        switch code?.lowercased() {
+        case "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated": return true
+        case "invalid_grant": return status == 400
+        default: return false
+        }
     }
 
     /// Same refresh Codex does: trade the refresh token for new tokens.
@@ -115,7 +139,7 @@ enum UsageClient {
         ])
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode
-        if status == 400 || status == 401 || status == 403 { throw UsageError.signedOut }
+        if let status, refreshRejected(status, data) { throw UsageError.signedOut }
         guard status == 200,
               let fresh = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let access = fresh["access_token"] as? String
@@ -136,8 +160,8 @@ enum UsageError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .signedOut: return "Sign-in expired. Remove and add this account again."
-        case .needsCodex: return "Open Codex to refresh this account's usage."
+        case .signedOut: return "Sign-in expired."
+        case .needsCodex: return "Use this account in Codex to refresh its usage."
         case .unavailable: return "Usage unavailable right now."
         }
     }

@@ -14,6 +14,15 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var usage: [String: UsageState] = [:]
 
+    /// Whether to confirm before a switch that interrupts something.
+    @Published private(set) var asksBeforeSwitching: Bool
+    /// A newer version found by the daily check, shown as one line in the menu.
+    @Published private(set) var availableUpdate: String?
+
+    private let defaults: UserDefaults
+    private static let asksKey = "asksBeforeSwitching"
+    private var nextUpdateCheck = Date.distantPast
+
     private var store: AccountStore?
     private var signIn: Task<Data, Error>?
     private var usageTask: Task<Void, Never>?
@@ -22,10 +31,25 @@ final class AppModel: ObservableObject {
     // Keep a rotated login available for retry if the Keychain temporarily refuses a write.
     private var pending: [String: (original: Data, fresh: Data)] = [:]
 
-    init() { refresh() }
+    init() {
+        defaults = .standard
+        asksBeforeSwitching = Self.asks(defaults)
+        refresh()
+    }
+
+    private static func asks(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: asksKey) as? Bool ?? true
+    }
+
+    func setAsksBeforeSwitching(_ on: Bool) {
+        defaults.set(on, forKey: Self.asksKey)
+        asksBeforeSwitching = on
+    }
 
     #if ACCOUNT_TESTS
-    init(testStore: AccountStore, waitingFor task: Task<Void, Never>) throws {
+    init(testStore: AccountStore, waitingFor task: Task<Void, Never>, defaults: UserDefaults) throws {
+        self.defaults = defaults
+        asksBeforeSwitching = Self.asks(defaults)
         store = testStore
         usageTask = task
         _ = try snapshot(testStore)
@@ -93,16 +117,18 @@ final class AppModel: ObservableObject {
         usageCheckedAt = Date()
         let jobs = accounts.compactMap { account -> (String, Data, Bool)? in
             guard let auth = store.authForUsage(account.key, current: current) else { return nil }
-            return (account.key, auth, account.key == current?.identity.key)
+            // Codex refreshes the logins it holds; doing it here would sign it out.
+            let mayRefresh = account.key != current?.identity.key && !store.codexHolds(account.key, current: current)
+            return (account.key, auth, mayRefresh)
         }
         for (key, _, _) in jobs where usage[key] == nil { usage[key] = .loading }
         usageTask = Task {
             defer { usageTask = nil }
             await withTaskGroup(of: (String, Result<Usage, Error>).self) { group in
-                for (key, auth, isCurrent) in jobs {
+                for (key, auth, mayRefresh) in jobs {
                     group.addTask {
                         do {
-                            let value = try await UsageClient.fetch(auth: auth, mayRefresh: !isCurrent) { fresh in
+                            let value = try await UsageClient.fetch(auth: auth, mayRefresh: mayRefresh) { fresh in
                                 do { try store.saveRefreshed(fresh, for: key, replacing: auth) }
                                 catch AccountStore.StoreError.changed { throw AccountStore.StoreError.changed }
                                 catch {
@@ -163,25 +189,18 @@ final class AppModel: ObservableObject {
             return
         }
         let codexWasOpen = CodexApp.isRunning
+        // Ask while everything is still running, so Cancel really changes nothing.
+        if asksBeforeSwitching,
+           let prompt = SwitchPrompt(account: account.label, app: codexWasOpen ? CodexApp.name : nil,
+                                     sessions: CodexApp.sessionsRunning) {
+            let answer = askToSwitch(prompt)
+            guard answer.proceed else { return }
+            if answer.stopAsking { setAsksBeforeSwitching(false) }
+        }
         do {
             if codexWasOpen {
-                busy = "Closing Codex…"
+                busy = "Closing \(CodexApp.name)…"
                 try await CodexApp.quit()
-            }
-            // Anything named codex still alive after the app's own helper has had a
-            // moment to exit is a terminal or editor session.
-            var othersRunning = CodexApp.otherSessionsRunning
-            for _ in 0..<10 where othersRunning {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                othersRunning = CodexApp.otherSessionsRunning
-            }
-            if othersRunning && !confirm(
-                "Codex is still running in a terminal or editor",
-                "That session keeps using the old account and could put it back when it refreshes. "
-                + "Close it first if you can.",
-                ok: "Switch Anyway") {
-                if codexWasOpen { await CodexApp.relaunch() }
-                return
             }
 
             busy = "Switching…"
@@ -192,13 +211,25 @@ final class AppModel: ObservableObject {
         if codexWasOpen && !CodexApp.isRunning { await CodexApp.relaunch() }
     }
 
+    lazy var askToSwitch: @MainActor (SwitchPrompt) -> (proceed: Bool, stopAsking: Bool) = { [unowned self] prompt in
+        let alert = self.alert("Switch to \(prompt.account)?", prompt.detail, buttons: ["Switch", "Cancel"])
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don't ask again"
+        return (alert.runModal() == .alertFirstButtonReturn, alert.suppressionButton?.state == .on)
+    }
+
     // MARK: Adding
 
     func addAccount() async {
-        await addAccount { try await WebSignIn().run() }
+        await completeSignIn { try await WebSignIn().run() }
     }
 
-    func addAccount(using authenticate: @escaping @MainActor () async throws -> Data) async {
+    /// Replaces an expired login, keeping the account's name and place in the list.
+    func signInAgain(_ account: Account) async {
+        await completeSignIn(for: account) { try await WebSignIn().run() }
+    }
+
+    func completeSignIn(for expected: Account? = nil, using authenticate: @escaping @MainActor () async throws -> Data) async {
         guard let store, !signingIn, busy == nil, !checkingForUpdates else { return }
         errorMessage = nil
         signingIn = true
@@ -208,6 +239,15 @@ final class AppModel: ObservableObject {
         do {
             let data = try await task.value
             guard !task.isCancelled, signIn != nil else { return }
+            if let expected {
+                let identity = try AuthFile.identity(of: data)
+                guard identity.key == expected.key else {
+                    let other = identity.email.isEmpty || identity.email == expected.email
+                        ? "a different account or workspace" : identity.email
+                    errorMessage = "You signed in to \(other), so nothing was changed. Try again with \(expected.label)."
+                    return
+                }
+            }
             let account = try store.add(authData: data)
             pending[account.key] = nil
             usage[account.key] = nil
@@ -273,7 +313,9 @@ final class AppModel: ObservableObject {
         checkingForUpdates = true
         defer { checkingForUpdates = false }
         do {
-            guard let release = try await Updater.check() else {
+            let release = try await Updater.check()
+            availableUpdate = release?.version
+            guard let release else {
                 inform("You're up to date", "Codex Switcher \(Updater.currentVersion) is the latest version.")
                 return
             }
@@ -288,6 +330,17 @@ final class AppModel: ObservableObject {
         } catch {
             busy = nil
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Looks for an update at most once a day, when the menu opens. Says nothing
+    /// unless there is one, and tries again in an hour if GitHub can't be reached.
+    func checkForUpdatesQuietly() {
+        guard Date() >= nextUpdateCheck, !checkingForUpdates else { return }
+        nextUpdateCheck = Date().addingTimeInterval(3_600)
+        Task {
+            do { availableUpdate = try await Updater.check()?.version } catch { return }
+            nextUpdateCheck = Date().addingTimeInterval(86_400)
         }
     }
 
@@ -307,20 +360,36 @@ final class AppModel: ObservableObject {
     }
 
     private func inform(_ title: String, _ detail: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = detail
-        alert.runModal()
+        alert(title, detail).runModal()
     }
 
     private func confirm(_ title: String, _ detail: String, ok: String) -> Bool {
+        alert(title, detail, buttons: [ok, "Cancel"]).runModal() == .alertFirstButtonReturn
+    }
+
+    private func alert(_ title: String, _ detail: String, buttons: [String] = []) -> NSAlert {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
-        alert.addButton(withTitle: ok)
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        buttons.forEach { alert.addButton(withTitle: $0) }
+        return alert
+    }
+}
+
+/// What a switch would interrupt. Nil when it wouldn't interrupt anything.
+struct SwitchPrompt {
+    let account: String
+    let detail: String
+
+    init?(account: String, app: String?, sessions: Bool) {
+        var parts: [String] = []
+        if let app { parts.append("\(app) will force-quit and reopen. Any task it's running will stop.") }
+        if sessions {
+            parts.append("Codex is also open in a terminal or editor, which keeps using the old account until you restart it.")
+        }
+        guard !parts.isEmpty else { return nil }
+        self.account = account
+        detail = parts.joined(separator: "\n\n")
     }
 }
