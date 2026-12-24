@@ -1,12 +1,25 @@
 import Foundation
 
-// The test executable excludes CodexApp.swift. Any attempt to control a real
-// desktop app is a test failure, including checks for running processes.
+// The test executable excludes CodexApp.swift. Outside `prompts`, which turns
+// the mock on, any attempt to look at or control a desktop app is a failure.
+@MainActor
 enum CodexApp {
-    static var isRunning: Bool { fatalError("Unexpected process lookup") }
-    static var otherSessionsRunning: Bool { fatalError("Unexpected session lookup") }
-    static func quit() async throws { fatalError("Unexpected quit") }
-    static func relaunch() async { fatalError("Unexpected relaunch") }
+    static var mocked = false
+    static var running = false, sessions = false
+    static var quits = 0, launches = 0
+    static let name = "ChatGPT"
+    static var isRunning: Bool { precondition(mocked, "Unexpected process lookup"); return running }
+    static var sessionsRunning: Bool { precondition(mocked, "Unexpected session lookup"); return sessions }
+    static func quit() async throws {
+        precondition(mocked, "Unexpected quit")
+        quits += 1
+        running = false
+    }
+    static func relaunch() async {
+        precondition(mocked, "Unexpected relaunch")
+        launches += 1
+        running = true
+    }
 }
 
 @main
@@ -87,7 +100,10 @@ struct AccountRegression {
         try await usage(a1, a2)
         callbacks()
         try update(home)
-        print("PASS: switching, storage, removal, cancellation, usage, callbacks and update recovery")
+        processes()
+        try linkedSessions(home.appendingPathComponent("linked"))
+        try await prompts(home.appendingPathComponent("prompts"))
+        print("PASS: switching, storage, removal, cancellation, usage, callbacks and update recovery, prompts, linked sessions")
     }
 
     static func controls(_ store: AccountStore, _ account: Account, _ config: URL) throws {
@@ -103,7 +119,7 @@ struct AccountRegression {
     static func interactions(_ store: AccountStore, _ target: Account, _ config: URL, _ data: Data) async throws {
         var resumeUsage: CheckedContinuation<Void, Never>?
         let waiting = Task<Void, Never> { await withCheckedContinuation { resumeUsage = $0 } }
-        let model = try AppModel(testStore: store, waitingFor: waiting)
+        let model = try AppModel(testStore: store, waitingFor: waiting, defaults: scratchDefaults())
         let first = Task { await model.switchTo(target) }
         while model.busy == nil || resumeUsage == nil { await Task.yield() }
         let duplicate = Task { await model.switchTo(target) }
@@ -117,7 +133,7 @@ struct AccountRegression {
 
         var finish: CheckedContinuation<Data, Never>?
         let attempt = Task {
-            await model.addAccount { await withCheckedContinuation { finish = $0 } }
+            await model.completeSignIn { await withCheckedContinuation { finish = $0 } }
         }
         while finish == nil { await Task.yield() }
         let before = store.accounts
@@ -147,7 +163,152 @@ struct AccountRegression {
         let reading = Usage(windows: [], limitReached: false)
         let record = UsageState.loaded(reading, checkedAt: .distantPast)
         precondition(record.failed(URLError(.timedOut)) == .loaded(reading, checkedAt: .distantPast, stale: true))
-        precondition(record.failed(UsageError.signedOut) == .unavailable(UsageError.signedOut.localizedDescription))
+        precondition(record.failed(UsageError.signedOut) == .expired)
+
+        // A block isn't an expired login, and must never trigger a refresh.
+        do {
+            _ = try await UsageClient.fetch(auth: original, mayRefresh: true, send: { _ in (403, Data()) },
+                                             rotate: { _ in fatalError("Unexpected refresh") }, persist: { _ in })
+            fatalError("Expected a failure")
+        } catch UsageError.unavailable {}
+        let reused = Data(#"{"error":{"code":"refresh_token_reused"}}"#.utf8)
+        let invalid = Data(#"{"error":"invalid_grant"}"#.utf8)
+        precondition(UsageClient.refreshRejected(401, Data()) && UsageClient.refreshRejected(400, reused))
+        precondition(UsageClient.refreshRejected(400, invalid) && !UsageClient.refreshRejected(403, Data("<html>".utf8)))
+        precondition(!UsageClient.refreshRejected(400, Data()) && !UsageClient.refreshRejected(503, invalid))
+
+        // 0% used is only "not started" while the whole window is still ahead.
+        for (used, left, started) in [(0, 18_000, false), (0, 9_000, true), (0, 0, false), (40, 9_000, true)] {
+            let body = try JSONSerialization.data(withJSONObject: ["rate_limit": ["primary_window": [
+                "used_percent": used, "limit_window_seconds": 18_000, "reset_after_seconds": left,
+                "reset_at": Date().timeIntervalSince1970 + Double(left),
+            ]]])
+            let value = try await UsageClient.fetch(auth: original, mayRefresh: false, send: { _ in (200, body) },
+                                                    persist: { _ in })
+            precondition(value.windows.first?.started == started)
+        }
+    }
+
+    static func scratchDefaults() -> UserDefaults {
+        let name = "codex-switcher-tests"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    static func processes() {
+        let table = """
+            1     0 launchd          /sbin/launchd
+          100     1 ChatGPT          /Applications/ChatGPT.app/Contents/MacOS/ChatGPT
+          101   100 codex            /Applications/ChatGPT.app/Contents/Resources/codex app-server
+          102   100 ChatGPT Helper   /Applications/ChatGPT.app/Contents/Helper --type=utility
+          103   102 codex            codex app-server
+          200     1 zsh              -zsh
+          201   200 codex            codex resume
+          300     1 codex            /opt/codex/bin/codex app-server --listen unix:// --managed-daemon
+          301     1 codex            /opt/codex/bin/codex app-server daemon pid-update-loop
+        """
+        let open = CodexProcesses(table: table, appPIDs: [100])
+        precondition(open.helpers == [101, 103] && open.sessions == [201])
+        precondition(CodexProcesses(table: "", appPIDs: []).sessions.isEmpty)
+    }
+
+    /// Codex's own second login: `other_sessions` in auth.json.
+    static func linkedSessions(_ home: URL) throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        func stamped(_ name: String, _ revision: Int, others: [Data] = []) throws -> Data {
+            var root = try JSONSerialization.jsonObject(with: login(name, revision)) as! [String: Any]
+            root["last_refresh"] = "2026-12-0\(revision)T00:00:00.123456Z"
+            root["kept"] = name
+            if !others.isEmpty { root["other_sessions"] = try others.map { try JSONSerialization.jsonObject(with: $0) } }
+            return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        }
+        var vault: Data?
+        let store = try AccountStore(home: home, read: { vault }, write: { vault = $0 })
+        let a = try store.add(authData: stamped("A", 1)), b = try store.add(authData: stamped("B", 1))
+        let c = try store.add(authData: stamped("C", 1))
+        func expect(_ actual: Data?, _ wanted: Data) throws { precondition(actual == wanted) }
+        func write(_ data: Data) throws { try data.write(to: store.activeAuthURL) }
+        func file() throws -> (active: String, others: [String]) {
+            let data = try Data(contentsOf: store.activeAuthURL)
+            return (AuthFile.refreshToken(data)!, AuthFile.otherSessions(in: data).map { AuthFile.refreshToken($0)! })
+        }
+        // Codex holds a newer B: take it, keep it out of A, and leave refreshing it to Codex.
+        try write(stamped("A", 2, others: [stamped("B", 3)]))
+        let current = try store.syncCurrent()
+        try expect(store.authForUsage(a.key, current: nil), stamped("A", 2))
+        try expect(store.authForUsage(b.key, current: nil), stamped("B", 3))
+        precondition(store.codexHolds(b.key, current: current) && !store.codexHolds(c.key, current: current))
+        // Switching to the login Codex already holds swaps the two.
+        try store.activate(b.key)
+        var now = try file()
+        precondition(now.active == "fixture-3" && now.others == ["fixture-2"])
+        // Any other account replaces the active one and leaves the second alone.
+        try store.activate(c.key)
+        now = try file()
+        precondition(now.active == "fixture-1" && now.others == ["fixture-2"])
+        // An older copy held by Codex never replaces a newer saved login.
+        try write(stamped("C", 1, others: [stamped("A", 1)]))
+        try store.syncCurrent()
+        try expect(store.authForUsage(a.key, current: nil), stamped("A", 2))
+        // Without a second login the saved bytes are written untouched.
+        try write(stamped("C", 1))
+        try store.activate(b.key)
+        try expect(Data(contentsOf: store.activeAuthURL), stamped("B", 3))
+        precondition(store.accounts.count == 3)
+    }
+
+    static func prompts(_ home: URL) async throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        var vault: Data?
+        let store = try AccountStore(home: home, read: { vault }, write: { vault = $0 })
+        let first = try store.add(authData: login("A", 1)), second = try store.add(authData: login("B", 1))
+        try store.activate(first.key)
+        let defaults = scratchDefaults()
+        // A finished task, so every usage refresh the model tries is skipped: no network.
+        let model = try AppModel(testStore: store, waitingFor: Task {}, defaults: defaults)
+        CodexApp.mocked = true
+        defer { CodexApp.mocked = false }
+
+        // Cancel comes before anything is touched.
+        CodexApp.running = true
+        var asked = 0
+        model.askToSwitch = { prompt in
+            asked += 1
+            precondition(CodexApp.quits == 0 && prompt.detail.contains("force-quit"))
+            return (false, true)
+        }
+        await model.switchTo(second)
+        precondition(asked == 1 && CodexApp.quits == 0 && CodexApp.running && model.asksBeforeSwitching)
+        precondition(model.currentKey == first.key && model.busy == nil)
+
+        // "Don't ask again" sticks, and the next switch goes straight through.
+        model.askToSwitch = { _ in asked += 1; return (true, true) }
+        await model.switchTo(second)
+        precondition(asked == 2 && CodexApp.quits == 1 && CodexApp.launches == 1 && model.currentKey == second.key)
+        precondition(!model.asksBeforeSwitching)
+        let reopened = try AppModel(testStore: store, waitingFor: Task {}, defaults: defaults)
+        precondition(!reopened.asksBeforeSwitching)
+        CodexApp.sessions = true
+        await model.switchTo(first)
+        precondition(asked == 2 && CodexApp.quits == 2 && model.currentKey == first.key)
+
+        // With nothing to interrupt there is nothing to ask.
+        model.setAsksBeforeSwitching(true)
+        CodexApp.running = false
+        CodexApp.sessions = false
+        await model.switchTo(second)
+        precondition(asked == 2 && CodexApp.quits == 2 && CodexApp.launches == 2)
+
+        // Signing in again updates that account in place, and only that account.
+        try store.rename(first.key, to: "Personal")
+        let renewed = try login("A", 2)
+        await model.completeSignIn(for: first) { renewed }
+        precondition(model.errorMessage == nil && store.authForUsage(first.key, current: nil) == renewed)
+        precondition(store.accounts.map(\.label) == ["Personal", second.label])
+        let stranger = try login("C", 1)
+        await model.completeSignIn(for: first) { stranger }
+        precondition(model.errorMessage != nil && store.accounts.count == 2)
     }
 
     static func callbacks() {

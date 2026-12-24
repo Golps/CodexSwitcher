@@ -39,6 +39,7 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
     private func show() {
         model.refresh()
         model.refreshUsage()
+        model.checkForUpdatesQuietly()
         // Keep the numbers live while the menu stays open.
         let model = self.model
         usageTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
@@ -57,13 +58,19 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53, self?.panel.isKeyWindow == true else { return event }
-            self?.hide()
+            // Escape ends a rename first, then closes the menu.
+            if self?.settingsPresentation.renaming != nil {
+                self?.settingsPresentation.renaming = nil
+            } else {
+                self?.hide()
+            }
             return nil
         }
     }
 
     private func hide() {
         lastHidden = Date()
+        settingsPresentation.renaming = nil
         panel.orderOut(nil)
         usageTimer?.invalidate()
         usageTimer = nil

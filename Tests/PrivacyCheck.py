@@ -68,6 +68,22 @@ class PrivacyCheck(unittest.TestCase):
                         'Synthetic committer fixture'], env=env, check=True)
         self.assertNotEqual(self.run_check(root, '--git-metadata').returncode, 0)
 
+    def test_github_may_commit_a_merge_but_not_author_one(self):
+        root = self.fixture('README.md', 'Clean source')
+        subprocess.run(['git', 'init', '-q', str(root)], check=True)
+
+        def commit(author, email):
+            env = dict(os.environ, GIT_AUTHOR_NAME=author, GIT_AUTHOR_EMAIL=email,
+                       GIT_COMMITTER_NAME='GitHub', GIT_COMMITTER_EMAIL='noreply@github.com')
+            subprocess.run(['git', '-C', str(root), '-c', 'commit.gpgsign=false',
+                            '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm',
+                            'Synthetic merge fixture'], env=env, check=True)
+
+        commit('Golps', '0+fixture@users.noreply.github.com')
+        self.assertEqual(self.run_check(root, '--git-metadata').returncode, 0)
+        commit('Fixture', 'fixture' + '@' + 'outlook.invalid')
+        self.assertNotEqual(self.run_check(root, '--git-metadata').returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

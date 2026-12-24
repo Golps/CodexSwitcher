@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 final class SettingsPresentation: ObservableObject {
     @Published var isExpanded = false
+    /// The account being renamed. Kept here so Escape and closing the menu can end it.
+    @Published var renaming: String?
     let layoutInvalidated = PassthroughSubject<Void, Never>()
 }
 

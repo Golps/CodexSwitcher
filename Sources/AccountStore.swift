@@ -47,6 +47,7 @@ final class AccountStore {
 
     struct Login {
         let identity: AuthIdentity
+        /// The whole file, which can also hold other logins Codex saved.
         let data: Data
     }
 
@@ -60,7 +61,14 @@ final class AccountStore {
     @discardableResult
     func syncCurrent() throws -> Login? {
         guard let login = try currentLogin() else { return nil }
-        try save(authData: login.data, identity: login.identity)
+        try save(authData: AuthFile.withoutOtherSessions(login.data), identity: login.identity)
+        // Codex may have refreshed a saved account while it held it.
+        for other in AuthFile.otherSessions(in: login.data) {
+            guard let identity = try? AuthFile.identity(of: other), identity.key != login.identity.key,
+                  let saved = vault.accounts.first(where: { $0.account.key == identity.key }),
+                  AuthFile.isNewer(other, than: saved.auth) else { continue }
+            try save(authData: other, identity: identity)
+        }
         return login
     }
 
@@ -68,20 +76,30 @@ final class AccountStore {
     /// that happened while Codex was closing before replacing the file.
     func activate(_ key: String) throws {
         try CodexConfig.requireFileStore(codexHome: codexHome)
+        let outgoing = try syncCurrent()
         guard let saved = vault.accounts.first(where: { $0.account.key == key }),
               try AuthFile.identity(of: saved.auth).key == key else { throw StoreError.changed }
-        let outgoing = try syncCurrent()
         if let outgoing {
             if outgoing.identity.key == key { return }
+            let expected = try AuthFile.withoutOtherSessions(outgoing.data)
             guard let data = try readVault(),
                   try JSONDecoder().decode(Vault.self, from: data).accounts.contains(where: {
-                      $0.account.key == outgoing.identity.key && $0.auth == outgoing.data
+                      $0.account.key == outgoing.identity.key && $0.auth == expected
                   }) else { throw StoreError.notSaved }
         }
         try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        let next = try AuthFile.activating(saved.auth, replacing: outgoing?.data)
         guard try currentLogin()?.data == outgoing?.data else { throw StoreError.changed }
-        try Self.writePrivate(saved.auth, to: activeAuthURL)
+        try Self.writePrivate(next, to: activeAuthURL)
+    }
+
+    /// Refresh tokens work once. When Codex holds the same login as one of its
+    /// other sessions, only Codex may refresh it, or its copy stops working.
+    func codexHolds(_ key: String, current: Login?) -> Bool {
+        guard let current, let saved = vault.accounts.first(where: { $0.account.key == key }),
+              let token = AuthFile.refreshToken(saved.auth) else { return false }
+        return AuthFile.otherSessions(in: current.data).contains { AuthFile.refreshToken($0) == token }
     }
 
     func authForUsage(_ key: String, current: Login?) -> Data? {

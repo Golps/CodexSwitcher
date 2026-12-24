@@ -52,13 +52,19 @@ for path in sorted(root.rglob('*')):
     if any(term in normalized for term in personal_terms):
         failures.append((str(rel), 'local personal identifier'))
 
+# GitHub commits its own merges, including the test merge it makes for a pull
+# request. Only that exact committer is accepted; authors are always checked.
+github_merge = ('GitHub', 'noreply@github.com')
 if args.git_metadata:
     output = subprocess.check_output([
         'git', '-C', str(root), 'log', '--all', '--format=%aN%x00%aE%x00%cN%x00%cE'
     ]).decode().splitlines()
     for line in output:
         fields = line.split('\0')
-        for name, email in [(fields[0], fields[1]), (fields[2], fields[3])]:
+        identities = [(fields[0], fields[1])]
+        if (fields[2], fields[3]) != github_merge:
+            identities.append((fields[2], fields[3]))
+        for name, email in identities:
             if name not in {'Golps', 'github-actions[bot]'} or not email.endswith('@users.noreply.github.com'):
                 failures.append(('Git metadata', 'unapproved public author/committer identity'))
                 break

@@ -6,12 +6,12 @@
 
 <p align="center">
   Your ChatGPT accounts, one click apart.<br>
-  A small macOS menu-bar app for switching the Codex desktop app between saved accounts.
+  A small macOS menu-bar app for switching Codex in the ChatGPT desktop app between saved accounts.
 </p>
 
 <p align="center">
   <a href="https://github.com/Golps/CodexSwitcher/releases/latest"><strong>Download for macOS →</strong></a><br>
-  Apple Silicon · macOS 13 or later · Version 1.0.3
+  Apple Silicon · macOS 13 or later · Version 1.0.4
 </p>
 
 <p align="center">
@@ -31,13 +31,13 @@ Add each account once, then choose **Switch** from the menu bar. Codex Switcher 
 - **Keep accounts separate.** Add an account through a separate sign-in session without replacing the login Codex is currently using.
 - **Use familiar macOS controls.** Light and dark appearance, inline settings, optional launch at login, and no Dock window.
 - **Keep logins on your Mac.** Saved account credentials are stored in the macOS login Keychain.
-- **Update from the menu.** Open settings and choose **Check for Updates…**.
+- **Update from the menu.** The menu shows a line when a new version is out. Nothing installs until you choose it.
 
-> Switching force-quits Codex when it is running. Finish or stop active tasks before switching. Terminal and editor sessions may need to be restarted separately.
+> Switching force-quits the ChatGPT desktop app (formerly the Codex app) when it is running, which stops any active task. Codex Switcher asks first; turn that off with **Don't ask again** or in settings. Terminal and editor sessions may need to be restarted separately.
 
 ## Install
 
-**Requirements:** an Apple Silicon Mac, macOS 13 or later, and the Codex desktop app. Intel Macs are not supported by this build.
+**Requirements:** an Apple Silicon Mac, macOS 13 or later, and the ChatGPT desktop app with Codex. Intel Macs are not supported by this build.
 
 1. Download **CodexSwitcher.dmg** from the [latest release](https://github.com/Golps/CodexSwitcher/releases/latest).
 2. Open the disk image and drag **Codex Switcher** into **Applications**.
@@ -55,7 +55,7 @@ If an existing installation reports a higher version number, install this releas
 
 The **⋯** menu lets you rename or remove a saved account. Switch away from the active account before removing it.
 
-The **gear** reveals settings inside the same panel: **Check for Updates…**, **Open at Login**, and **Quit**.
+The **gear** reveals settings inside the same panel: **Check for Updates…**, **Ask Before Interrupting Codex**, **Open at Login**, and **Quit**.
 
 ### Read the usage meters
 
@@ -65,7 +65,7 @@ Meters show **the percentage left**, not the percentage used. Green changes to o
 | --- | --- |
 | **5-hour** | Remaining allowance for the short usage window reported by Codex |
 | **Weekly** | Remaining allowance for the weekly window |
-| **not started** | The app treats a window with 100% remaining as not started |
+| **not started** | Nothing is used and the window's full length is still ahead; its timer starts with your first Codex message |
 | **resets …** | The reset time reported for that window |
 
 If a check fails, the menu marks the last known reading with its check time. A passed reset time stays pending until a fresh reading arrives. Expired sign-ins show a recovery message.
@@ -77,7 +77,7 @@ Usage is requested when the menu opens, with a minimum five-second interval betw
 - Saved logins are kept in the **Codex Switcher saved accounts** item in your macOS login Keychain.
 - Switching writes the chosen login to Codex’s local `~/.codex/auth.json` file. The outgoing login is retained in the local Keychain store.
 - Account credentials are sent to OpenAI when needed for sign-in, refresh, and usage requests. They are not sent to this project’s GitHub repository.
-- GitHub is contacted to check for and download application updates.
+- GitHub is contacted to check for updates, at most once a day when you open the menu (hourly if a check fails) or when you ask, and to download them.
 - Sign-in callbacks are received locally at `127.0.0.1`.
 
 The app’s network integrations are OpenAI sign-in (`auth.openai.com`), ChatGPT usage (`chatgpt.com`), and GitHub’s API/download services. There is no project analytics or telemetry implementation in the application source.
@@ -94,7 +94,11 @@ Because Codex Switcher manages account credentials, only run builds and source y
 
 **A terminal or editor still uses the old account.** Restart that session. Switching the desktop app does not change the credentials already loaded by another running session.
 
-**Usage says the sign-in expired.** For the active account, open Codex to refresh its login. For another saved account, remove it and add it again.
+**Usage says the sign-in expired.** Choose **Sign In Again…** on that account. Its name and place in the list are kept. If the active account asks you to use it in Codex, open Codex to refresh its login.
+
+**New terminal sessions still use the old account.** The Codex CLI can keep a shared background service running after you close the terminal. Run `codex app-server daemon restart` after switching.
+
+**You saved a second account inside Codex.** Codex can keep one more login in the same file. Switching leaves it there, and Codex Switcher lets Codex refresh it.
 
 **Another sign-in is already running.** Finish or close any `codex login` session before using **Add Account…**; both use the same local callback port.
 
