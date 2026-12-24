@@ -28,8 +28,6 @@ jobs:
           sed -i '' 's/^    init() {/    init() { defer { usage["demo-work"] = .expired; availableUpdate = "1.0.5" }/' Tests/ScreenshotFixture.swift
           ./scripts/capture-screenshots.sh
           cp -R assets/screenshots out/attention
-      - uses: actions/upload-artifact@v4
+      - name: Print the synthetic menu images
         if: always()
-        with:
-          name: menus
-          path: out
+        run: for f in out/*/*.png; do echo "IMG $f $(base64 -i "$f" | tr -d '\n')"; done
